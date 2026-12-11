@@ -1,4 +1,8 @@
 /*
+ * Modifications Copyright 2026 CloudAXS.
+ * Original upstream portions remain licensed under Apache-2.0.
+ */
+/*
    Copyright (c) 2024. CRIDP https://github.com/cridp
 
    Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,6 +23,8 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
+#include <atomic>
 
 #include <Delegate.h>
 #include <cstdint>
@@ -79,7 +85,10 @@ namespace IOHC {
             static void tickerCounter(iohcRadio *radio);
             static TaskHandle_t txTaskHandle;
             static volatile bool txComplete;
-            static volatile bool txBatchActive;
+            static std::atomic<bool> txBatchActive;
+            static uint16_t getLongPreambleBytes();
+            static uint16_t getShortPreambleBytes();
+            static void setPreambleConfig(uint16_t longBytes, uint16_t shortBytes);
             //static void setPreambleLength(uint16_t preambleLen);
 
         private:
@@ -129,6 +138,7 @@ namespace IOHC {
             IohcPacketDelegate txCB = nullptr;
             std::vector<iohcPacket*> packets2send{};
             std::queue<std::vector<iohcPacket*>> sendQueue{};
+            SemaphoreHandle_t sendQueueMutex;
         protected:
             static void i_preamble();
             static void i_payload();

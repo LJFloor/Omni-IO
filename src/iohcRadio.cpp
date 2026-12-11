@@ -28,13 +28,46 @@
 #include <log_buffer.h>
 #include <utils.h>
 #include <web_server_handler.h>
+#include <nvs_helpers.h>
 #if defined(MQTT)
 #include <mqtt_handler.h>
 #endif
-#define LONG_PREAMBLE_MS 1920
-#define SHORT_PREAMBLE_MS 40
+// Preamble length in bytes for SX1276 FSK register (REG_PREAMBLE: 1 byte = 8 bits = 208.33 us @ 38400 baud)
+// Long preamble: 1920 bytes = 15360 bits = 400 ms (io-homecontrol Low Power Mode / LPM wake-up duration for solar/battery motors like Velux KSX 100 WW)
+// Short preamble: 40 bytes = 320 bits = 8.33 ms (fast repeats for already-awake receivers)
+#ifndef LONG_PREAMBLE_BYTES
+#define LONG_PREAMBLE_BYTES 1920
+#endif
+
+#ifndef SHORT_PREAMBLE_BYTES
+#define SHORT_PREAMBLE_BYTES 40
+#endif
 
 namespace IOHC {
+    uint16_t iohcRadio::getLongPreambleBytes() {
+        uint16_t val = 0;
+        if (nvs_read_u16(NVS_KEY_RF_LONG_PREAMBLE, val) && val > 0) {
+            return val;
+        }
+        return LONG_PREAMBLE_BYTES;
+    }
+
+    uint16_t iohcRadio::getShortPreambleBytes() {
+        uint16_t val = 0;
+        if (nvs_read_u16(NVS_KEY_RF_SHORT_PREAMBLE, val) && val > 0) {
+            return val;
+        }
+        return SHORT_PREAMBLE_BYTES;
+    }
+
+    void iohcRadio::setPreambleConfig(uint16_t longBytes, uint16_t shortBytes) {
+        if (longBytes > 0) {
+            nvs_write_u16(NVS_KEY_RF_LONG_PREAMBLE, longBytes);
+        }
+        if (shortBytes > 0) {
+            nvs_write_u16(NVS_KEY_RF_SHORT_PREAMBLE, shortBytes);
+        }
+    }
     static void radioTickerTaskLoop(void *arg) {
         auto *radio = static_cast<iohcRadio *>(arg);
         const TickType_t interval = pdMS_TO_TICKS(1);
@@ -51,7 +84,7 @@ namespace IOHC {
     volatile iohcRadio::RadioState iohcRadio::radioState = iohcRadio::RadioState::IDLE;
     TaskHandle_t iohcRadio::txTaskHandle = nullptr;
     volatile bool iohcRadio::txComplete = false;
-    volatile bool iohcRadio::txBatchActive = false;
+    std::atomic<bool> iohcRadio::txBatchActive{false};
 
 
     TaskHandle_t handle_interrupt;
@@ -60,6 +93,7 @@ namespace IOHC {
     struct Callback {
         IohcPacketDelegate *callback;
         iohcPacket *packet;
+        bool isTxCompletion;
     };
 
     static volatile uint32_t twoWPayloadIrqCount = 0;
@@ -128,10 +162,6 @@ namespace IOHC {
      * the interrupt service routine is complete.
      */
     void IRAM_ATTR handle_payload_interrupt_fromisr() {
-        if (!digitalRead(RADIO_PACKET_AVAIL)) {
-            return;
-        }
-
         BaseType_t xHigherPriorityTaskWoken = pdFALSE;
         if (iohcRadio::txBatchActive) {
             iohcRadio::txComplete = true;
@@ -139,6 +169,9 @@ namespace IOHC {
                 vTaskNotifyGiveFromISR(iohcRadio::txTaskHandle, &xHigherPriorityTaskWoken);
             }
         } else {
+            if (!digitalRead(RADIO_PACKET_AVAIL)) {
+                return;
+            }
             twoWPayloadIrqCount++;
             iohcRadio::setRadioState(iohcRadio::RadioState::PAYLOAD);
             vTaskNotifyGiveFromISR(handle_interrupt, &xHigherPriorityTaskWoken);
@@ -168,6 +201,14 @@ namespace IOHC {
         while (true) {
             if (xQueueReceive(callbackQueue, &callback, portMAX_DELAY) == pdPASS && callback != NULL) {
                 setCrashMarker("radio: callback dispatch");
+                if (callback->isTxCompletion && callback->packet) {
+                    packetStamp.store(esp_timer_get_time());
+                    callback->packet->decode(false);
+                    addLogMessage(String(callback->packet->decodeToString(true).c_str()));
+#if defined(MQTT)
+                    publishRadioLogEvent(callback->packet, "TX");
+#endif
+                }
                 if (callback->callback && *(callback->callback) && callback->packet) {
                     (*(callback->callback))(callback->packet);
                 }
@@ -178,7 +219,8 @@ namespace IOHC {
         }
     }
 
-    iohcRadio::iohcRadio() {
+    iohcRadio::iohcRadio() : sendQueueMutex(xSemaphoreCreateMutex()) {
+        configASSERT(sendQueueMutex);
         Radio::initHardware();
         Radio::calibrate();
 
@@ -281,7 +323,7 @@ namespace IOHC {
         // Enable frequency hopping to scan all configured channels.
 #if defined(ESP32)
         if (!tickerTaskHandle &&
-            xTaskCreatePinnedToCore(radioTickerTaskLoop, "radioTicker", 4096, this,
+            xTaskCreatePinnedToCore(radioTickerTaskLoop, "radioTicker", 8192, this,
                                     4, &tickerTaskHandle, 0) != pdPASS) {
             tickerTaskHandle = nullptr;
             addLogMessage("Failed to create radio ticker task");
@@ -537,21 +579,28 @@ void iohcRadio::queueSend(std::vector<iohcPacket *> &iohcTx) {
     if (iohcTx.empty()) {
         return;
     }
+    xSemaphoreTake(sendQueueMutex, portMAX_DELAY);
     sendQueue.push(std::move(iohcTx));
-    ets_printf("TX: Queued send batch. Queue depth=%d\n", static_cast<int>(sendQueue.size()));
+    const auto queueDepth = sendQueue.size();
+    xSemaphoreGive(sendQueueMutex);
+    ets_printf("TX: Queued send batch. Queue depth=%d\n", static_cast<int>(queueDepth));
 }
 
 void iohcRadio::startQueuedSend() {
-    if (radioState == RadioState::TX || packets2send.size() > 0 || sendQueue.empty()) {
+    xSemaphoreTake(sendQueueMutex, portMAX_DELAY);
+    if (txBatchActive || radioState == RadioState::TX || !packets2send.empty() || sendQueue.empty()) {
+        xSemaphoreGive(sendQueueMutex);
         return;
     }
 
-    setCrashMarker("radio: startQueuedSend");
     packets2send = std::move(sendQueue.front());
     sendQueue.pop();
     txCounter = 0;
     txComplete = false;
     txBatchActive = true;
+    xSemaphoreGive(sendQueueMutex);
+
+    setCrashMarker("radio: startQueuedSend");
     resumeTwoWScanAfterTx = twoWScanActive && twoWScanUntilMs > millis();
     resumeTwoWScanUntilMs = resumeTwoWScanAfterTx ? twoWScanUntilMs : 0;
     resumeTwoWScanWindowMs = resumeTwoWScanAfterTx
@@ -574,8 +623,10 @@ void iohcRadio::startQueuedSend() {
     auto packet = packets2send[txCounter];
 
     // 🟢 Set long preamble for first packet
-    Radio::setPreambleLength(LONG_PREAMBLE_MS);
-    ets_printf("TX: Using LONG preamble (%d ms)\n", LONG_PREAMBLE_MS);
+    const uint16_t longPreamble = getLongPreambleBytes();
+    Radio::setPreambleLength(longPreamble);
+    ets_printf("TX: Using LONG preamble (%d bytes / ~%llu ms)\n",
+               longPreamble, (static_cast<uint64_t>(longPreamble) * 8000ULL) / 38400ULL);
 
     // Send first packet immediately
     Radio::setStandby();
@@ -686,6 +737,8 @@ void iohcRadio::onTxTicker(void *arg) {
 
     radio->setRadioState(RadioState::TX); // Stay TX until done
     Radio::setStandby();
+    const uint16_t shortPreamble = getShortPreambleBytes();
+    Radio::setPreambleLength(shortPreamble);
     if (packet->frequency != 0) {
         Radio::setCarrier(Radio::Carrier::Frequency, packet->frequency);
     }
@@ -703,8 +756,8 @@ void iohcRadio::onTxTicker(void *arg) {
                esp_timer_get_time());
 }
 
-bool queueCallback(IohcPacketDelegate* callback, iohcPacket* packet) {
-    if (!callback || !packet) {
+bool queueCallback(IohcPacketDelegate* callback, iohcPacket* packet, bool isTxCompletion = false) {
+    if (!packet) {
         return false;
     }
     Callback *callbackData = (Callback*) pvPortMalloc(sizeof(Callback));
@@ -714,6 +767,7 @@ bool queueCallback(IohcPacketDelegate* callback, iohcPacket* packet) {
 
     callbackData->callback = callback;
     callbackData->packet = packet;
+    callbackData->isTxCompletion = isTxCompletion;
 
     if (xQueueSendToBack(callbackQueue, &callbackData, pdMS_TO_TICKS(25)) != pdPASS) {
         addLogMessage("Radio callback queue full; dropping packet");
@@ -735,15 +789,7 @@ bool queueCallback(IohcPacketDelegate* callback, iohcPacket* packet) {
  */
     bool IRAM_ATTR iohcRadio::sent(iohcPacket *packet) {
         bool ret = false;
-        if (packet) {
-            packetStamp.store(esp_timer_get_time());
-            packet->decode(true);
-            addLogMessage(String(packet->decodeToString(true).c_str()));
-#if defined(MQTT)
-            publishRadioLogEvent(packet, "TX");
-#endif
-        }
-        if (txCB && !queueCallback(&txCB, packet)) {
+        if (!queueCallback(txCB ? &txCB : nullptr, packet, true)) {
             delete packet;
         }
         return ret;

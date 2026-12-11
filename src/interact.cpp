@@ -19,6 +19,7 @@
  */
 #include <fileSystemHelpers.h>
 #include <iohcRemote1W.h>
+#include <iohcRadio.h>
 #include <iohcCozyDevice2W.h>
 #include <iohcOtherDevice2W.h>
 #include <iohcRemoteMap.h>
@@ -261,22 +262,24 @@ void createCommands() {
         }
         IOHC::iohcRemote1W::getInstance()->renameRemote(cmd->at(1), name);
     });
-    Cmd::addHandler((char *) "time1W", (char *) "Set 1W device travel time", [](Tokens *cmd)-> void {
+    Cmd::addHandler((char *) "time1W", (char *) "Set 1W device travel time (open & close)", [](Tokens *cmd)-> void {
         if (cmd->size() < 3) {
-            Serial.println("Usage: time1W <description> <seconds>");
+            Serial.println("Usage: time1W <description> <openSeconds> [closeSeconds]");
             return;
         }
-        uint32_t t = strtoul(cmd->at(2).c_str(), nullptr, 10);
-        IOHC::iohcRemote1W::getInstance()->setTravelTime(cmd->at(1), t);
+        uint32_t openSec = strtoul(cmd->at(2).c_str(), nullptr, 10);
+        uint32_t closeSec = (cmd->size() >= 4) ? strtoul(cmd->at(3).c_str(), nullptr, 10) : openSec;
+        IOHC::iohcRemote1W::getInstance()->setTravelTimes(cmd->at(1), openSec, closeSec);
     });
 
     Cmd::addHandler((char *) "list1W", (char *) "List 1W devices", [](Tokens *cmd)-> void {
         const auto &remotes = IOHC::iohcRemote1W::getInstance()->getRemotes();
         for (const auto &r : remotes) {
-            Serial.printf("%s: %s %u %s\n",
+            Serial.printf("%s: %s [open=%us close=%us] %s\n",
                           r.description.c_str(),
                           r.name.c_str(),
-                          r.travelTime,
+                          r.openTravelTime,
+                          r.closeTravelTime,
                           r.paired ? "paired" : "unpaired");
         }
     });
@@ -480,6 +483,24 @@ void createCommands() {
         IOHC::lastFromAddress.store(zero);
         broadcastLastAddress("------", "", "");
         Serial.println("Last address cleared");
+    });
+    Cmd::addHandler((char *) "radioPreamble", (char *) "Get/set radio preamble bytes (usage: radioPreamble [long_bytes] [short_bytes])", [](Tokens *cmd)-> void {
+        if (cmd->size() > 1) {
+            uint16_t longBytes = atoi(cmd->at(1).c_str());
+            uint16_t shortBytes = (cmd->size() > 2) ? atoi(cmd->at(2).c_str()) : 0;
+            IOHC::iohcRadio::setPreambleConfig(longBytes, shortBytes);
+            Serial.printf("Radio preamble updated: long=%d bytes (~%d ms), short=%d bytes (~%d ms)\n",
+                          IOHC::iohcRadio::getLongPreambleBytes(),
+                          (IOHC::iohcRadio::getLongPreambleBytes() * 8000) / 38400,
+                          IOHC::iohcRadio::getShortPreambleBytes(),
+                          (IOHC::iohcRadio::getShortPreambleBytes() * 8000) / 38400);
+        } else {
+            Serial.printf("Current radio preamble: long=%d bytes (~%d ms), short=%d bytes (~%d ms)\n",
+                          IOHC::iohcRadio::getLongPreambleBytes(),
+                          (IOHC::iohcRadio::getLongPreambleBytes() * 8000) / 38400,
+                          IOHC::iohcRadio::getShortPreambleBytes(),
+                          (IOHC::iohcRadio::getShortPreambleBytes() * 8000) / 38400);
+        }
     });
 #if defined(MQTT)
     Cmd::addHandler((char *) "mqttIp", (char *) "Set MQTT server IP", [](Tokens *cmd)-> void {

@@ -61,6 +61,9 @@
             fallbackTimeoutInput: document.getElementById("fallback-timeout"),
             fallbackStatus: document.getElementById("fallback-status"),
             fallbackSaveButton: document.getElementById("fallback-save"),
+            roamEnabledInput: document.getElementById("roam-enabled"),
+            roamNightlyInput: document.getElementById("roam-nightly"),
+            roamStatus: document.getElementById("roam-status"),
             displayEnabledInput: document.getElementById("display-enabled"),
             displayScreensaverTimeoutInput: document.getElementById("display-screensaver-timeout"),
             displayOffTimeoutInput: document.getElementById("display-off-timeout"),
@@ -254,10 +257,16 @@
             logEntry.style.display = "none";
         }
 
-        app.elements.statusMessages.appendChild(logEntry);
-        app.elements.statusMessages.scrollTop = app.elements.statusMessages.scrollHeight;
-        while (app.elements.statusMessages.children.length > 300) {
-            app.elements.statusMessages.removeChild(app.elements.statusMessages.firstChild);
+        var logContainer = app.elements.statusMessages;
+        var distanceFromBottom = logContainer.scrollHeight - logContainer.scrollTop - logContainer.clientHeight;
+        var followLatest = distanceFromBottom <= 24;
+
+        logContainer.appendChild(logEntry);
+        while (logContainer.children.length > 300) {
+            logContainer.removeChild(logContainer.firstChild);
+        }
+        if (followLatest) {
+            logContainer.scrollTop = logContainer.scrollHeight;
         }
         updateLogCount(app);
 
@@ -710,6 +719,7 @@
         app.loadWifiConfig();
         app.loadNetworkConfig();
         app.loadFallbackConfig();
+        if (typeof app.loadRoamConfig === "function") app.loadRoamConfig();
         app.loadDisplayConfig();
         app.loadSyslogConfig();
         app.fetchAndDisplayDevices();

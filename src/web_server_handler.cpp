@@ -20,6 +20,7 @@
 #include <interact.h>
 #include <iohcCryptoHelpers.h>
 #include <iohcRemote1W.h>
+#include <iohcRadio.h>
 #include <iohcRemoteMap.h>
 #include <iohcPacket.h>
 #include <log_buffer.h>
@@ -68,20 +69,44 @@ struct TwoWFrameLog {
 
 static std::vector<TwoWFrameLog> g_twoWFrameLog;
 static constexpr size_t TWO_W_FRAME_LOG_LIMIT = 30;
+static SemaphoreHandle_t g_twoWStatusMutex = nullptr;
+
+static bool takeTwoWStatusMutex() {
+  return g_twoWStatusMutex && xSemaphoreTake(g_twoWStatusMutex, portMAX_DELAY) == pdTRUE;
+}
+
+struct TwoWStatusSnapshot {
+  TwoWStatus status;
+  std::vector<TwoWFrameLog> frames;
+};
+
+static bool snapshotTwoWStatus(TwoWStatusSnapshot &snapshot) {
+  if (!takeTwoWStatusMutex()) {
+    return false;
+  }
+  snapshot.status = g_twoWStatus;
+  snapshot.frames = g_twoWFrameLog;
+  xSemaphoreGive(g_twoWStatusMutex);
+  return true;
+}
 
 static void fillTwoWStatus(JsonObject &obj) {
-  obj["lastTxCommand"] = g_twoWStatus.lastTxCommand;
-  obj["lastTxResult"] = g_twoWStatus.lastTxResult;
-  obj["lastTxError"] = g_twoWStatus.lastTxError;
-  obj["lastRxType"] = g_twoWStatus.lastRxType;
-  obj["lastRxFrequency"] = g_twoWStatus.lastRxFrequency;
-  obj["lastRxFrom"] = g_twoWStatus.lastRxFrom;
-  obj["lastRxTo"] = g_twoWStatus.lastRxTo;
-  obj["lastRxCmd"] = g_twoWStatus.lastRxCmd;
-  obj["lastRxData"] = g_twoWStatus.lastRxData;
-  obj["lastRxCounter"] = g_twoWStatus.lastRxCounter;
+  TwoWStatusSnapshot snapshot;
+  if (!snapshotTwoWStatus(snapshot)) {
+    return;
+  }
+  obj["lastTxCommand"] = snapshot.status.lastTxCommand;
+  obj["lastTxResult"] = snapshot.status.lastTxResult;
+  obj["lastTxError"] = snapshot.status.lastTxError;
+  obj["lastRxType"] = snapshot.status.lastRxType;
+  obj["lastRxFrequency"] = snapshot.status.lastRxFrequency;
+  obj["lastRxFrom"] = snapshot.status.lastRxFrom;
+  obj["lastRxTo"] = snapshot.status.lastRxTo;
+  obj["lastRxCmd"] = snapshot.status.lastRxCmd;
+  obj["lastRxData"] = snapshot.status.lastRxData;
+  obj["lastRxCounter"] = snapshot.status.lastRxCounter;
   JsonArray frames = obj["frames"].to<JsonArray>();
-  for (const auto &frame : g_twoWFrameLog) {
+  for (const auto &frame : snapshot.frames) {
     JsonObject item = frames.add<JsonObject>();
     item["counter"] = frame.counter;
     item["type"] = frame.type;
@@ -278,9 +303,13 @@ void broadcastEspHomeStatus() {
 }
 
 void updateTwoWTxStatus(const String &command, const String &result, bool isError) {
+  if (!takeTwoWStatusMutex()) {
+    return;
+  }
   g_twoWStatus.lastTxCommand = command;
   g_twoWStatus.lastTxResult = result;
   g_twoWStatus.lastTxError = isError;
+  xSemaphoreGive(g_twoWStatusMutex);
   broadcastTwoWStatus();
 }
 
@@ -302,6 +331,9 @@ void updateTwoWRxStatus(const String &packetType, const String &from,
     safeData = safeData.substring(0, 180) + "...";
   }
 
+  if (!takeTwoWStatusMutex()) {
+    return;
+  }
   g_twoWStatus.lastRxType = packetType;
   g_twoWStatus.lastRxFrequency = frequency;
   g_twoWStatus.lastRxFrom = from;
@@ -321,6 +353,7 @@ void updateTwoWRxStatus(const String &packetType, const String &from,
   while (g_twoWFrameLog.size() > TWO_W_FRAME_LOG_LIMIT) {
     g_twoWFrameLog.erase(g_twoWFrameLog.begin());
   }
+  xSemaphoreGive(g_twoWStatusMutex);
   broadcastTwoWStatus();
 }
 
@@ -424,6 +457,8 @@ void handleApiDevices(AsyncWebServerRequest *request, JsonArray &root) {
     deviceObj["description"] = r.description.c_str();
     deviceObj["position"] = r.positionTracker.getPosition();
     deviceObj["travel_time"] = r.travelTime;
+    deviceObj["open_travel_time"] = r.openTravelTime;
+    deviceObj["close_travel_time"] = r.closeTravelTime;
     deviceObj["paired"] = r.paired;
     deviceObj["active"] = r.paired;
     deviceObj["repeatOnNoResponse"] = r.repeatOnNoResponse;
@@ -780,11 +815,14 @@ static void scheduleRestart(const char *taskName) {
   if (!rebootScheduled.exchange(true)) {
     xTaskCreate(
       [](void *) {
-        vTaskDelay(pdMS_TO_TICKS(3000));
+        vTaskDelay(pdMS_TO_TICKS(1200));
+        ws.closeAll(1001, "restarting");
+        ws.cleanupClients();
+        vTaskDelay(pdMS_TO_TICKS(1800));
         ESP.restart();
       },
       taskName,
-      2048,
+      3072,
       nullptr,
       5,
       nullptr
@@ -911,6 +949,79 @@ void handleApiFallbackSet(AsyncWebServerRequest *request, JsonObject &doc, JsonO
   root["message"] = "Fallback AP settings saved";
 }
 
+void handleApiRoamGet(AsyncWebServerRequest *request, JsonObject &root) {
+  bool enabled = true;
+  uint16_t threshold = 55;
+  uint16_t delta = 15;
+  uint16_t interval = 30;
+  bool nightOnly = true;
+  uint16_t startHour = 0;
+  uint16_t endHour = 7;
+
+  nvs_read_bool(NVS_KEY_NET_ROAM_EN, enabled);
+  nvs_read_u16(NVS_KEY_NET_ROAM_THRESH, threshold);
+  nvs_read_u16(NVS_KEY_NET_ROAM_DELTA, delta);
+  nvs_read_u16(NVS_KEY_NET_ROAM_INTERVAL, interval);
+  nvs_read_bool(NVS_KEY_NET_ROAM_NIGHT, nightOnly);
+  nvs_read_u16(NVS_KEY_NET_ROAM_START, startHour);
+  nvs_read_u16(NVS_KEY_NET_ROAM_END, endHour);
+
+  root["enabled"] = enabled;
+  root["threshold"] = threshold;
+  root["delta"] = delta;
+  root["interval"] = interval;
+  root["nightOnly"] = nightOnly;
+  root["startHour"] = startHour;
+  root["endHour"] = endHour;
+  root["currentRssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
+
+  if (WiFi.status() == WL_CONNECTED && WiFi.BSSID()) {
+    uint8_t *b = WiFi.BSSID();
+    char bssidStr[18];
+    snprintf(bssidStr, sizeof(bssidStr), "%02X:%02X:%02X:%02X:%02X:%02X",
+             b[0], b[1], b[2], b[3], b[4], b[5]);
+    root["currentBssid"] = bssidStr;
+  } else {
+    root["currentBssid"] = "";
+  }
+}
+
+void handleApiRoamSet(AsyncWebServerRequest *request, JsonObject &doc, JsonObject &root) {
+  bool enabled = doc["enabled"] | true;
+  int rawThresh = doc["threshold"] | 55;
+  if (rawThresh < 0) rawThresh = -rawThresh;
+  if (rawThresh < 30) rawThresh = 30;
+  if (rawThresh > 90) rawThresh = 90;
+
+  int rawDelta = doc["delta"] | 15;
+  if (rawDelta < 5) rawDelta = 5;
+  if (rawDelta > 40) rawDelta = 40;
+
+  int rawInterval = doc["interval"] | 30;
+  if (rawInterval < 5) rawInterval = 5;
+  if (rawInterval > 720) rawInterval = 720;
+
+  bool nightOnly = doc["nightOnly"] | true;
+  int startHour = doc["startHour"] | 0;
+  if (startHour < 0) startHour = 0;
+  if (startHour > 23) startHour = 23;
+
+  int endHour = doc["endHour"] | 7;
+  if (endHour < 0) endHour = 0;
+  if (endHour > 23) endHour = 23;
+
+  nvs_write_bool(NVS_KEY_NET_ROAM_EN, enabled);
+  nvs_write_u16(NVS_KEY_NET_ROAM_THRESH, static_cast<uint16_t>(rawThresh));
+  nvs_write_u16(NVS_KEY_NET_ROAM_DELTA, static_cast<uint16_t>(rawDelta));
+  nvs_write_u16(NVS_KEY_NET_ROAM_INTERVAL, static_cast<uint16_t>(rawInterval));
+  nvs_write_bool(NVS_KEY_NET_ROAM_NIGHT, nightOnly);
+  nvs_write_u16(NVS_KEY_NET_ROAM_START, static_cast<uint16_t>(startHour));
+  nvs_write_u16(NVS_KEY_NET_ROAM_END, static_cast<uint16_t>(endHour));
+
+  root["success"] = true;
+  root["message"] = "WiFi roaming settings saved";
+}
+
 void handleApiWifiGet(AsyncWebServerRequest *request, JsonObject &root) {
   root["ssid"] = getConfiguredWiFiSSID();
   root["connected"] = WiFi.status() == WL_CONNECTED;
@@ -993,7 +1104,7 @@ void handleApiInfo(AsyncWebServerRequest *request, JsonObject &root) {
   root["environment"] = "unknown";
 #endif
 #else
-  root["version"] = "3.1.1";
+  root["version"] = "3.2.0";
 #endif
   root["uptimeMs"] = millis();
   root["freeHeap"] = ESP.getFreeHeap();
@@ -1025,6 +1136,8 @@ void handleApiInfo(AsyncWebServerRequest *request, JsonObject &root) {
   root["esphomeEnabled"] = false;
   root["esphomeName"] = "";
 #endif
+  root["radioLongPreamble"] = IOHC::iohcRadio::getLongPreambleBytes();
+  root["radioShortPreamble"] = IOHC::iohcRadio::getShortPreambleBytes();
 }
 
 void handleApiLogs(AsyncWebServerRequest *request, JsonArray &root) {
@@ -1167,7 +1280,7 @@ void handleApiDisplaySet(AsyncWebServerRequest *request, JsonObject &doc, JsonOb
 
 #if defined(SYSLOG)
 void handleApiSyslogGet(AsyncWebServerRequest *request, JsonObject &root) {
-  initSyslog();
+  loadSyslogConfig();
 
   root["enabled"] = syslog_enabled;
   root["server"] = syslog_server.c_str();
@@ -1427,25 +1540,16 @@ void handleApiEspHomeSet(AsyncWebServerRequest *request, JsonObject &doc, JsonOb
 
 void handleFirmwareUpdate(AsyncWebServerRequest *request) {
   if (Update.hasError()) {
+    String message = "Firmware update failed";
+    if (Update.getError() != 0) {
+      message += ": error=" + String(Update.getError());
+    }
     request->send(500, "application/json",
-                  "{\"message\":\"Firmware update failed\"}");
+                  String("{\"message\":\"") + message + "\"}");
   } else {
     request->send(200, "application/json",
                   "{\"message\":\"Firmware update successful, rebooting\"}");
-    static std::atomic<bool> rebootScheduled{false};
-    if (!rebootScheduled.exchange(true)) {
-      xTaskCreate(
-        [](void *) {
-          vTaskDelay(pdMS_TO_TICKS(3000));
-          ESP.restart();
-        },
-        "reboot",
-        2048,
-        nullptr,
-        5,
-        nullptr
-      );
-    }
+    scheduleRestart("ota-reboot");
   }
 }
 
@@ -1459,7 +1563,7 @@ void handleFirmwareUpload(AsyncWebServerRequest *request, String filename,
     }
   }
   if (!Update.hasError()) {
-    if (Update.write(data, len) != len) {
+    if (len && Update.write(data, len) != len) {
       Update.printError(Serial);
     }
   }
@@ -1481,20 +1585,7 @@ void handleFilesystemUpdate(AsyncWebServerRequest *request) {
   } else {
     request->send(200, "application/json",
                   "{\"message\":\"Filesystem update successful, rebooting\"}");
-    static std::atomic<bool> rebootScheduled{false};
-    if (!rebootScheduled.exchange(true)) {
-      xTaskCreate(
-        [](void *) {
-          vTaskDelay(pdMS_TO_TICKS(3000));
-          ESP.restart();
-        },
-        "reboot",
-        2048,
-        nullptr,
-        5,
-        nullptr
-      );
-    }
+    scheduleRestart("fs-reboot");
   }
 }
 
@@ -1527,6 +1618,9 @@ void handleFilesystemUpload(AsyncWebServerRequest *request, String filename,
 
 void setupWebServer() {
   Serial.println("Initializing HTTP server ...");
+  if (!g_twoWStatusMutex) {
+    g_twoWStatusMutex = xSemaphoreCreateMutex();
+  }
 
   if (!LittleFS.exists("/web_interface_data/index.html")) {
     Serial.println("Warning: /web_interface_data/index.html not found");
@@ -1543,6 +1637,7 @@ void setupWebServer() {
   server.on("/api/wifi", HTTP_GET, jsonGet(handleApiWifiGet));
   server.on("/api/network", HTTP_GET, jsonGet(handleApiNetworkGet));
   server.on("/api/fallback", HTTP_GET, jsonGet(handleApiFallbackGet));
+  server.on("/api/roam", HTTP_GET, jsonGet(handleApiRoamGet));
 #if defined(SSD1306_DISPLAY)
   server.on("/api/display", HTTP_GET, jsonGet(handleApiDisplayGet));
 #endif
@@ -1560,6 +1655,7 @@ void setupWebServer() {
   server.on("/api/wifi", HTTP_POST, jsonPost(handleApiWifiSet));
   server.on("/api/network", HTTP_POST, jsonPost(handleApiNetworkSet));
   server.on("/api/fallback", HTTP_POST, jsonPost(handleApiFallbackSet));
+  server.on("/api/roam", HTTP_POST, jsonPost(handleApiRoamSet));
 #if defined(SSD1306_DISPLAY)
   server.on("/api/display", HTTP_POST, jsonPost(handleApiDisplaySet));
 #endif
@@ -1622,7 +1718,12 @@ void setupWebServer() {
 }
 
 void loopWebServer() {
-  ws.cleanupClients();
+  static uint32_t lastCleanupMs = 0;
+  const uint32_t nowMs = millis();
+  if (nowMs - lastCleanupMs >= 1000) {
+    lastCleanupMs = nowMs;
+    ws.cleanupClients(4);
+  }
 }
 
 #endif // defined(WEBSERVER)
